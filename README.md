@@ -167,12 +167,12 @@ As the **Lead Frontend Developer**, I was responsible for:
 │  │   (State Management)  │  │  │    (Navigation)       │            │
 │  └───────────┬───────────┘  │  └───────────────────────┘            │
 │              │              │                                       │
-│    ┌─────────┼─────────┬────┴────────┐                              │
-│    │         │         │             │                              │
-│  ┌─▼──────┐ ┌▼──────┐ ┌▼─────────┐ ┌─▼────────┐                     │
-│  │Firebase│ │Stripe │ │  Cloud   │ │Meta Pixel│                     │
-│  │Backend │ │Payments│ │Functions │ │ Tracking │                     │
-│  └─┬──────┘ └───────┘ └──────────┘ └──────────┘                     │
+│    ┌─────────┼────────-─┬───┴───-─────┐                             │
+│    │         │          │             │                             │
+│  ┌─▼──────┐ ┌▼──────-┐ ┌▼─────────┐ ┌─▼────────┐                    │
+│  │Firebase│ │Stripe  │ │  Cloud   │ │Meta Pixel│                    │
+│  │Backend │ │Payments│ │Functions │ │ Tracking │                    │
+│  └─┬──────┘ └───────-┘ └──────────┘ └──────────┘                    │
 │    │                                                                │
 │  ┌─┴────────────────────────────────────────┐                       │
 │  │ • Firestore (Database)                   │                       │
