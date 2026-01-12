@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="/logo-cr.png" alt="SeniorCoderz Logo" width="120" height="120"/>
+  <img src="/assets/logo-cr.svg" alt="SeniorCoderz Logo" width="120" height="120"/>
 </p>
 
 <h1 align="center">SeniorCoderz School</h1>
