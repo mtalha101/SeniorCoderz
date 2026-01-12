@@ -1,0 +1,1652 @@
+import Editor from '@monaco-editor/react';
+import { doc } from 'firebase/firestore';
+import { BookOpen, Check, ChevronDown, ChevronRight, Circle, Copy, Eye, HelpCircle, Lightbulb, Menu, Play, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import { useNavigate, useParams } from 'react-router-dom';
+import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import remarkGfm from 'remark-gfm';
+import { db } from '../config/firebase';
+import { useAuth } from '../contexts/AuthContext';
+import { CodeAnalysisResponse, codeAnalysisService } from '../services/codeAnalysisService';
+import { projectService } from '../services/firestoreService';
+import { pyodideService } from '../services/pyodideService';
+import { Project, ProjectLessonDetail, ProjectModule } from '../types/firestore';
+
+const LessonPage: React.FC = () => {
+    const { projectId, language, moduleId, lessonId } = useParams<{
+        projectId: string;
+        language: string;
+        moduleId: string;
+        lessonId: string;
+    }>();
+    const navigate = useNavigate();
+    const { currentUser } = useAuth();
+    const [project, setProject] = useState<Project | null>(null);
+    const [modules, setModules] = useState<ProjectModule[]>([]);
+    const [currentModuleIndex, setCurrentModuleIndex] = useState(0);
+    const [currentLessonIndex, setCurrentLessonIndex] = useState(0);
+    const [currentLesson, setCurrentLesson] = useState<ProjectLessonDetail | null>(null);
+    const [code, setCode] = useState('');
+    const [isRunning, setIsRunning] = useState(false);
+    const [hasError, setHasError] = useState(false);
+    const [isMenuOpen, setIsMenuOpen] = useState(false);
+    const [showSolution, setShowSolution] = useState(false);
+    const [expandedModules, setExpandedModules] = useState<Set<number>>(new Set([0])); // Only first module expanded by default
+    const [output, setOutput] = useState('');
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+    const [copiedCode, setCopiedCode] = useState<Set<string>>(new Set());
+    const [pyodideLoading, setPyodideLoading] = useState(false);
+    const [pyodideReady, setPyodideReady] = useState(false);
+    const [isCorrect, setIsCorrect] = useState(false);
+    const [showSuccessModal, setShowSuccessModal] = useState(false);
+    const [userProgress, setUserProgress] = useState<Map<string, any>>(new Map());
+    const [completedLessons, setCompletedLessons] = useState<Set<string>>(new Set());
+    const [showReportIssueModal, setShowReportIssueModal] = useState(false);
+    const [issueDescription, setIssueDescription] = useState('');
+    const [issueType, setIssueType] = useState('');
+    const [issueSeverity, setIssueSeverity] = useState('');
+    const [runButtonCooldown, setRunButtonCooldown] = useState(false);
+    const [aiAnalysis, setAiAnalysis] = useState<CodeAnalysisResponse | null>(null);
+    const [isAnalyzing, setIsAnalyzing] = useState(false);
+    const [showHintModal, setShowHintModal] = useState(false);
+    const codeBlockCounter = useRef(0);
+    const assignmentCodeBlockCounter = useRef(0);
+    const editorRef = useRef<any>(null);
+
+    // Load user progress for the project
+    const loadUserProgress = async (projectId: string) => {
+        if (!currentUser) return { progressMap: new Map(), completedSet: new Set() };
+
+        try {
+            const projectRef = doc(db, 'projects', projectId);
+            const progressData = await projectService.getUserProgressForProject(currentUser.uid, projectRef);
+
+            console.log('progressData', progressData);
+
+            // Create maps for easy lookup
+            const progressMap = new Map();
+            const completedSet = new Set<string>();
+
+            // For each progress document, get the latest attempt to get the user's code
+            for (const progress of progressData) {
+                const lessonKey = `${progress.moduleRef.id}_${progress.lessonRef.id}`;
+
+                // Get the latest attempt for this lesson
+                try {
+                    const attempts = await projectService.getUserAttemptsForLesson(
+                        currentUser.uid,
+                        progress.projectRef,
+                        progress.moduleRef,
+                        progress.lessonRef
+                    );
+
+                    if (attempts.length > 0) {
+                        // Use the latest attempt (first in the array since it's ordered by createdAt desc)
+                        const latestAttempt = attempts[0];
+                        progressMap.set(lessonKey, {
+                            ...progress,
+                            ...latestAttempt
+                        });
+                    } else {
+                        // No attempts yet, just store the progress info
+                        progressMap.set(lessonKey, progress);
+                    }
+                } catch (error) {
+                    console.error(`Failed to load attempts for lesson ${lessonKey}:`, error);
+                    // Still store the progress info even if attempts fail to load
+                    progressMap.set(lessonKey, progress);
+                }
+
+                // Mark as completed if status is 'completed'
+                if (progress.status === 'completed') {
+                    completedSet.add(lessonKey);
+                }
+            }
+
+            setUserProgress(progressMap);
+            setCompletedLessons(completedSet);
+            return { progressMap, completedSet };
+        } catch (error) {
+            console.error('Failed to load user progress:', error);
+            return { progressMap: new Map(), completedSet: new Set() };
+        }
+    };
+
+    // Get the appropriate code for a lesson (user's code if available, otherwise starter code)
+    const getLessonCode = (lessonDetail: ProjectLessonDetail, moduleId: string, lessonId: string, progressMap?: Map<string, any>): string => {
+        const lessonKey = `${moduleId}_${lessonId}`;
+        const progressData = progressMap || userProgress;
+        const userProgressData = progressData.get(lessonKey);
+
+        if (userProgressData && userProgressData.code) {
+            return userProgressData.code;
+        }
+
+        return lessonDetail.starterCode;
+    };
+
+
+    // Update URL when navigating between lessons
+    const updateURL = (newProjectId: string, newLanguage: string, newModuleId: string, newLessonId: string) => {
+        const newURL = `/projects/${newProjectId}/${newLanguage}/${newModuleId}/${newLessonId}`;
+        navigate(newURL);
+    };
+
+    // Handle report issue
+    const handleReportIssue = () => {
+        setShowReportIssueModal(true);
+    };
+
+    // Submit issue report
+    const submitIssueReport = async () => {
+        if (!issueType.trim()) {
+            alert('Please select an issue type.');
+            return;
+        }
+
+        try {
+            // Store the issue report in Firestore
+            const issueData = {
+                userId: currentUser?.uid || 'anonymous',
+                projectId,
+                language,
+                moduleId,
+                lessonId,
+                issueType: issueType.trim(),
+                issueSeverity: issueSeverity || 'medium',
+                description: issueDescription.trim(),
+                status: 'open',
+                createdAt: new Date(),
+                updatedAt: new Date(),
+                userAgent: navigator.userAgent,
+                url: window.location.href,
+                browserInfo: {
+                    userAgent: navigator.userAgent,
+                    language: navigator.language,
+                    platform: navigator.platform,
+                    cookieEnabled: navigator.cookieEnabled,
+                    onLine: navigator.onLine
+                }
+            };
+
+            // Add to reported_issues collection
+            await projectService.reportIssue(issueData);
+
+            // Show success message
+            alert('Issue reported successfully! Thank you for your feedback. We will review it shortly.');
+
+            // Reset form and close modal
+            setShowReportIssueModal(false);
+            setIssueDescription('');
+            setIssueType('');
+            setIssueSeverity('');
+        } catch (error) {
+            console.error('Error reporting issue:', error);
+            alert('Failed to report issue. Please try again later.');
+        }
+    };
+
+    // Reset counters and copied state when lesson changes
+    useEffect(() => {
+        codeBlockCounter.current = 0;
+        assignmentCodeBlockCounter.current = 0;
+        setCopiedCode(new Set());
+        setIsCorrect(false);
+        setShowSuccessModal(false);
+    }, [lessonId]);
+
+    // Initialize Pyodide after the page loads
+    useEffect(() => {
+        const initializePyodide = async () => {
+            try {
+                setPyodideLoading(true);
+                await pyodideService.initialize();
+                setPyodideReady(true);
+                console.log('Pyodide initialized successfully');
+            } catch (error) {
+                console.error('Failed to initialize Pyodide:', error);
+                setError('Failed to initialize Python runtime');
+            } finally {
+                setPyodideLoading(false);
+            }
+        };
+
+        // Initialize Pyodide after a short delay to ensure page is loaded
+        const timer = setTimeout(initializePyodide, 1000);
+        return () => clearTimeout(timer);
+    }, []);
+
+    // Fetch project data
+    useEffect(() => {
+        const fetchProjectData = async () => {
+            if (!projectId || !language || !moduleId || !lessonId) return;
+
+            try {
+                setLoading(true);
+                setError(null);
+
+                // Fetch project details
+                const projectData = await projectService.getProject(projectId);
+                if (!projectData) {
+                    setError('Project not found');
+                    return;
+                }
+                setProject(projectData);
+
+                // Load user progress for this project
+                const { progressMap } = await loadUserProgress(projectData.id);
+
+                console.log('progressMap', progressMap);
+
+                // Fetch modules for the project
+                const modulesData = await projectService.getProjectModules(projectId, language);
+                setModules(modulesData);
+
+                // Find the current module and lesson indices from URL parameters
+                const currentModuleIndex = modulesData.findIndex(module => module.id === moduleId);
+                const currentModule = modulesData[currentModuleIndex];
+
+                if (currentModule) {
+                    const currentLessonIndex = currentModule.lessons.findIndex(lesson => lesson.id === lessonId);
+                    const currentLesson = currentModule.lessons[currentLessonIndex];
+
+                    if (currentLesson) {
+                        setCurrentModuleIndex(currentModuleIndex);
+                        setCurrentLessonIndex(currentLessonIndex);
+
+                        const lessonDetail = await projectService.getProjectLesson(
+                            projectId,
+                            language,
+                            moduleId,
+                            lessonId
+                        );
+                        if (lessonDetail) {
+                            setCurrentLesson(lessonDetail);
+
+                            const lessonCode = getLessonCode(lessonDetail, moduleId, lessonId, progressMap);
+                            console.log('lessonCode', lessonCode);
+                            setCode(lessonCode);
+
+                            // Restore analysis from progressMap if available
+                            const lessonKey = `${moduleId}_${lessonId}`;
+                            const userProgressData = progressMap.get(lessonKey);
+                            setOutput(userProgressData?.output || '');
+                            if (userProgressData && userProgressData.aiAnalysis) {
+                                console.log('Setting AI Analysis:', userProgressData.aiAnalysis);
+                                // Reconstruct CodeAnalysisResponse format
+                                const reconstructedResponse: CodeAnalysisResponse = {
+                                    success: true,
+                                    data: {
+                                        progressDocId: userProgressData.id || '',
+                                        attemptId: userProgressData.id || '',
+                                        aiAnalysis: userProgressData.aiAnalysis,
+                                        passed: userProgressData.passed || false
+                                    },
+                                    message: 'Analysis restored from progress'
+                                };
+                                setAiAnalysis(reconstructedResponse);
+                            } else {
+                                console.log('No AI Analysis found for lesson:', lessonKey);
+                            }
+                        }
+                    } else {
+                        setError('Lesson not found');
+                    }
+                } else {
+                    setError('Module not found');
+                }
+            } catch (err) {
+                console.error('Error fetching project data:', err);
+                setError('Failed to load project data');
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        fetchProjectData();
+    }, [projectId, language, moduleId, lessonId, currentUser]);
+
+    const currentModule = modules[currentModuleIndex];
+
+    const handleEditorDidMount = (editor: any) => {
+        editorRef.current = editor;
+        if (code) {
+            setCode(code);
+        } else if (currentLesson) {
+            setCode(currentLesson.starterCode);
+        }
+    };
+
+
+    const runCode = async () => {
+        if (!currentLesson || runButtonCooldown) return;
+
+        // Set cooldown immediately
+        setRunButtonCooldown(true);
+
+        // Reset cooldown after 3 seconds
+        setTimeout(() => {
+            setRunButtonCooldown(false);
+        }, 3000);
+
+        setIsRunning(true);
+        setHasError(false);
+        setOutput('');
+        setIsCorrect(false);
+        setShowSuccessModal(false);
+
+        try {
+            // Check if Pyodide is ready
+            if (!pyodideReady) {
+                setOutput('Python runtime is still loading. Please wait...');
+                setIsRunning(false);
+                return;
+            }
+
+            // Execute Python code using Pyodide
+            const result = await pyodideService.executeCode(code);
+
+            if (result.error) {
+                setHasError(true);
+                setOutput(`Error: ${result.error}`);
+            } else {
+                setHasError(false);
+                // Combine result and output
+                const combinedOutput = result.output + (result.result ? `\n${result.result}` : '');
+                setOutput(combinedOutput || 'Code executed successfully (no output)');
+
+                // Output comparison is now handled by the API analysis
+
+                // Analyze code using API
+                if (project && currentModule && currentUser) {
+                    setIsAnalyzing(true);
+                    setAiAnalysis(null);
+
+                    try {
+                        const language = project.languages[0] || 'python';
+
+                        // Create reference paths for the API
+                        const projectRef = `/projects/${project.id}`;
+                        const moduleRef = `/projects/${project.id}/${language}/${currentModule.id}`;
+                        const lessonRef = `/projects/${project.id}/${language}/${currentModule.id}/lessons/${currentLesson.id}`;
+
+                        const analysisRequest = {
+                            userId: currentUser.uid,
+                            code: code,
+                            output: combinedOutput,
+                            assignment: currentLesson.assignment || '',
+                            expectedOutput: currentLesson.expectedOutput || '',
+                            projectRef: projectRef,
+                            moduleRef: moduleRef,
+                            lessonRef: lessonRef
+                        };
+
+                        const analysisResponse = await codeAnalysisService.analyzeCode(analysisRequest);
+                        setAiAnalysis(analysisResponse);
+
+                        // Update userProgress with analysis data
+                        const lessonKey = `${currentModule.id}_${currentLesson.id}`;
+                        console.log('Storing AI Analysis for lesson:', lessonKey, 'Analysis:', analysisResponse);
+                        setUserProgress(prev => {
+                            const newMap = new Map(prev);
+                            const existingData = newMap.get(lessonKey) || {};
+                            const updatedData = {
+                                ...existingData,
+                                analysis: analysisResponse.data?.aiAnalysis || null
+                            };
+                            console.log('Updated progress data:', updatedData);
+                            newMap.set(lessonKey, updatedData);
+                            return newMap;
+                        });
+
+                        // Set isCorrect based on API response
+                        if (analysisResponse.success && analysisResponse.data) {
+                            setIsCorrect(analysisResponse.data.passed);
+
+                            // If the analysis was successful and code passed, show success modal
+                            if (analysisResponse.data.passed) {
+                                setShowSuccessModal(true);
+                                setCompletedLessons(prev => new Set([...prev, lessonKey]));
+                            }
+                        }
+                    } catch (error) {
+                        console.error('Failed to analyze code:', error);
+                        setAiAnalysis({
+                            success: false,
+                            error: error instanceof Error ? error.message : 'Unknown error',
+                            message: 'Failed to analyze code. Please try again.'
+                        });
+                    } finally {
+                        setIsAnalyzing(false);
+                    }
+                }
+            }
+        } catch (error) {
+            setHasError(true);
+            setOutput('Error: ' + (error as Error).message);
+        } finally {
+            setIsRunning(false);
+        }
+    };
+
+
+    const toggleModule = (moduleIndex: number) => {
+        setExpandedModules(prev => {
+            const newSet = new Set(prev);
+            if (newSet.has(moduleIndex)) {
+                newSet.delete(moduleIndex);
+            } else {
+                newSet.add(moduleIndex);
+            }
+            return newSet;
+        });
+    };
+
+    const goToLesson = async (moduleIndex: number, lessonIndex: number) => {
+        if (!project) return;
+
+        const language = project.languages[0] || 'python';
+        const module = modules[moduleIndex];
+        const lesson = module.lessons[lessonIndex];
+
+        // Navigate first
+        updateURL(project.id, language, module.id, lesson.id);
+
+        // Update state immediately for UI responsiveness
+        setCurrentModuleIndex(moduleIndex);
+        setCurrentLessonIndex(lessonIndex);
+        setOutput('');
+        setHasError(false);
+        setIsMenuOpen(false);
+        setError(null); // Clear any previous errors
+        setLoading(true); // Show loading state
+        setAiAnalysis(null); // Clear previous analysis
+
+        // Automatically expand the target module
+        setExpandedModules(prev => new Set([...prev, moduleIndex]));
+
+        // Then fetch the lesson data
+        try {
+            const lessonDetail = await projectService.getProjectLesson(
+                project.id,
+                language,
+                module.id,
+                lesson.id
+            );
+
+            if (lessonDetail) {
+                setCurrentLesson(lessonDetail);
+                const lessonCode = getLessonCode(lessonDetail, module.id, lesson.id);
+                setCode(lessonCode);
+
+                // Restore analysis from userProgress if available
+                const lessonKey = `${module.id}_${lesson.id}`;
+                const userProgressData = userProgress.get(lessonKey);
+                if (userProgressData && userProgressData.analysis) {
+                    // Reconstruct CodeAnalysisResponse format
+                    const reconstructedResponse: CodeAnalysisResponse = {
+                        success: true,
+                        data: {
+                            progressDocId: userProgressData.id || '',
+                            attemptId: userProgressData.id || '',
+                            aiAnalysis: userProgressData.analysis,
+                            passed: userProgressData.passed || false
+                        },
+                        message: 'Analysis restored from progress'
+                    };
+                    setAiAnalysis(reconstructedResponse);
+                }
+            } else {
+                throw new Error('Lesson not found');
+            }
+        } catch (error) {
+            console.error('Error loading lesson:', error);
+            setError(`Failed to load lesson: ${lesson.title}. Please try again or report this issue.`);
+            setCurrentLesson(null);
+        } finally {
+            setLoading(false); // Always hide loading state
+        }
+    };
+
+
+    const copyToClipboard = useCallback(async (text: string, buttonId: string) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setCopiedCode(prev => new Set([...prev, buttonId]));
+            setTimeout(() => {
+                setCopiedCode(prev => {
+                    const newSet = new Set(prev);
+                    newSet.delete(buttonId);
+                    return newSet;
+                });
+            }, 2000);
+        } catch (err) {
+            console.error('Failed to copy text: ', err);
+        }
+    }, []);
+
+    // Create stable markdown components
+    const markdownComponents = useMemo(() => ({
+        h1: ({ children }: any) => (
+            <h1 className="text-4xl font-bold bg-gradient-to-r from-cyan-400 via-blue-500 to-purple-600 bg-clip-text text-transparent mb-8 mt-8 first:mt-0 border-b-2 border-cyan-400/30 pb-4">
+                {children}
+            </h1>
+        ),
+        h2: ({ children }: any) => (
+            <h2 className="text-2xl font-bold text-cyan-400 mb-6 mt-8 first:mt-0 relative pl-4">
+                <div className="absolute left-0 top-1/2 transform -translate-y-1/2 w-1 h-8 bg-gradient-to-b from-cyan-400 to-blue-500 rounded-full"></div>
+                {children}
+            </h2>
+        ),
+        h3: ({ children }: any) => (
+            <h3 className="text-xl font-semibold text-cyan-300 mb-4 mt-6 first:mt-0 flex items-center">
+                <span className="w-2 h-2 bg-cyan-400 rounded-full mr-3"></span>
+                {children}
+            </h3>
+        ),
+        h4: ({ children }: any) => (
+            <h4 className="text-lg font-semibold text-gray-200 mb-3 mt-5 first:mt-0">
+                {children}
+            </h4>
+        ),
+        p: ({ children }: any) => (
+            <p className="text-gray-300 leading-relaxed mb-6 text-base">
+                {children}
+            </p>
+        ),
+        ul: ({ children }: any) => (
+            <ul className="mb-6 space-y-3 text-gray-300 pl-4">
+                {children}
+            </ul>
+        ),
+        ol: ({ children }: any) => (
+            <ol className="mb-6 space-y-3 text-gray-300 pl-4">
+                {children}
+            </ol>
+        ),
+        li: ({ children }: any) => (
+            <li className="leading-relaxed relative pl-6 before:absolute before:left-0 before:top-2 before:w-2 before:h-2 before:bg-cyan-400 before:rounded-full before:content-['']">
+                {children}
+            </li>
+        ),
+        code: ({ children, className }: any) => {
+            const isInline = !className;
+            return isInline ? (
+                <code className="bg-gray-800 text-cyan-300 px-2 py-1 rounded text-sm font-mono border border-gray-700">
+                    {children}
+                </code>
+            ) : (
+                <code className={className}>
+                    {children}
+                </code>
+            );
+        },
+        pre: ({ children, className }: any) => {
+            // Better text extraction from React children
+            const extractText = (node: any): string => {
+                if (typeof node === 'string') {
+                    return node;
+                }
+                if (typeof node === 'number') {
+                    return String(node);
+                }
+                if (Array.isArray(node)) {
+                    return node.map(extractText).join('');
+                }
+                if (node && typeof node === 'object' && node.props && node.props.children) {
+                    return extractText(node.props.children);
+                }
+                return '';
+            };
+
+            const codeText = extractText(children);
+
+            // Extract language from className (e.g., "language-python" -> "python")
+            const match = /language-(\w+)/.exec(className || '');
+            const language = match ? match[1] : 'python';
+
+            // Create a unique ID using a counter
+            const blockId = `main-code-${++codeBlockCounter.current}`;
+
+            return (
+                <div className="mb-8">
+                    <div className="bg-gray-900 rounded-xl border border-gray-700 overflow-hidden shadow-2xl">
+                        <div className="bg-gray-800 px-6 py-3 border-b border-gray-700 flex items-center justify-between">
+                            <div className="flex items-center space-x-3">
+                                <div className="flex space-x-2">
+                                    <div className="w-3 h-3 bg-red-500 rounded-full"></div>
+                                    <div className="w-3 h-3 bg-yellow-500 rounded-full"></div>
+                                    <div className="w-3 h-3 bg-green-500 rounded-full"></div>
+                                </div>
+                                <span className="text-gray-400 text-sm font-medium capitalize">{language}</span>
+                            </div>
+                            <button
+                                onClick={() => copyToClipboard(codeText, blockId)}
+                                className="flex items-center space-x-2 px-3 py-1.5 bg-gray-700 hover:bg-gray-600 rounded-lg transition-all duration-200 text-sm text-gray-300 hover:text-white"
+                            >
+                                {copiedCode.has(blockId) ? (
+                                    <Check className="h-4 w-4 text-green-400" />
+                                ) : (
+                                    <Copy className="h-4 w-4" />
+                                )}
+                                <span className={copiedCode.has(blockId) ? 'text-green-400' : ''}>
+                                    {copiedCode.has(blockId) ? 'Copied!' : 'Copy'}
+                                </span>
+                            </button>
+                        </div>
+                        <SyntaxHighlighter
+                            language={language}
+                            style={vscDarkPlus}
+                            customStyle={{
+                                margin: 0,
+                                padding: '24px',
+                                background: 'transparent',
+                                fontSize: '14px',
+                                lineHeight: '1.6',
+                            }}
+                            showLineNumbers={false}
+                            wrapLines={true}
+                            wrapLongLines={true}
+                        >
+                            {codeText}
+                        </SyntaxHighlighter>
+                    </div>
+                </div>
+            );
+        },
+        blockquote: ({ children }: any) => (
+            <blockquote className="border-l-4 border-cyan-400 pl-6 py-4 mb-6 bg-gradient-to-r from-cyan-500/5 to-blue-500/5 rounded-r-lg relative">
+                <div className="text-gray-300 italic leading-relaxed">
+                    {children}
+                </div>
+                <div className="absolute top-4 left-2 text-cyan-400 text-2xl opacity-30">"</div>
+            </blockquote>
+        ),
+        strong: ({ children }: any) => (
+            <strong className="font-bold text-white bg-gradient-to-r from-cyan-400 to-blue-500 bg-clip-text text-transparent">
+                {children}
+            </strong>
+        ),
+        em: ({ children }: any) => (
+            <em className="italic text-cyan-300 font-medium">
+                {children}
+            </em>
+        ),
+        hr: () => (
+            <div className="my-8 flex items-center">
+                <div className="flex-1 h-px bg-gradient-to-r from-transparent via-cyan-400 to-transparent"></div>
+                <div className="mx-4 text-cyan-400">◆</div>
+                <div className="flex-1 h-px bg-gradient-to-r from-transparent via-cyan-400 to-transparent"></div>
+            </div>
+        ),
+        table: ({ children }: any) => (
+            <div className="overflow-x-auto mb-6">
+                <table className="min-w-full border border-gray-700 rounded-lg overflow-hidden">
+                    {children}
+                </table>
+            </div>
+        ),
+        thead: ({ children }: any) => (
+            <thead className="bg-gray-800">
+                {children}
+            </thead>
+        ),
+        tbody: ({ children }: any) => (
+            <tbody className="bg-gray-900">
+                {children}
+            </tbody>
+        ),
+        tr: ({ children }: any) => (
+            <tr className="border-b border-gray-700">
+                {children}
+            </tr>
+        ),
+        th: ({ children }: any) => (
+            <th className="px-4 py-3 text-left text-sm font-semibold text-cyan-400">
+                {children}
+            </th>
+        ),
+        td: ({ children }: any) => (
+            <td className="px-4 py-3 text-sm text-gray-300">
+                {children}
+            </td>
+        ),
+        text: ({ children }: any) => {
+            if (typeof children === 'string') {
+                // Handle emojis and special characters
+                const processedText = children
+                    .replace(/⚠️/g, '⚠️')
+                    .replace(/✅/g, '✅')
+                    .replace(/❌/g, '❌')
+                    .replace(/✏️/g, '✏️')
+                    .replace(/→/g, '→');
+
+                return <span className="whitespace-pre-wrap">{processedText}</span>;
+            }
+            return children;
+        },
+    }), [copyToClipboard, copiedCode]);
+
+    // Create stable assignment markdown components
+    const assignmentMarkdownComponents = useMemo(() => ({
+        h1: ({ children }: any) => (
+            <h1 className="text-xl font-bold text-blue-300 mb-3">
+                {children}
+            </h1>
+        ),
+        h2: ({ children }: any) => (
+            <h2 className="text-lg font-semibold text-blue-300 mb-2">
+                {children}
+            </h2>
+        ),
+        h3: ({ children }: any) => (
+            <h3 className="text-base font-semibold text-blue-300 mb-2">
+                {children}
+            </h3>
+        ),
+        h4: ({ children }: any) => (
+            <h4 className="text-base font-medium text-blue-300 mb-2">
+                {children}
+            </h4>
+        ),
+        p: ({ children }: any) => (
+            <p className="text-blue-100 leading-relaxed mb-4">
+                {children}
+            </p>
+        ),
+        ul: ({ children }: any) => (
+            <ul className="mb-4 space-y-2 text-blue-100 pl-4">
+                {children}
+            </ul>
+        ),
+        ol: ({ children }: any) => (
+            <ol className="mb-4 space-y-2 text-blue-100 pl-4">
+                {children}
+            </ol>
+        ),
+        li: ({ children }: any) => (
+            <li className="leading-relaxed relative pl-4 before:absolute before:left-0 before:top-2 before:w-1.5 before:h-1.5 before:bg-blue-400 before:rounded-full before:content-['']">
+                {children}
+            </li>
+        ),
+        code: ({ children, className }: any) => {
+            const isInline = !className;
+            return isInline ? (
+                <code className="bg-blue-800/50 text-blue-200 px-2 py-1 rounded text-sm font-mono">
+                    {children}
+                </code>
+            ) : (
+                <code className={className}>
+                    {children}
+                </code>
+            );
+        },
+        pre: ({ children, className }: any) => {
+            // Better text extraction from React children
+            const extractText = (node: any): string => {
+                if (typeof node === 'string') {
+                    return node;
+                }
+                if (typeof node === 'number') {
+                    return String(node);
+                }
+                if (Array.isArray(node)) {
+                    return node.map(extractText).join('');
+                }
+                if (node && typeof node === 'object' && node.props && node.props.children) {
+                    return extractText(node.props.children);
+                }
+                return '';
+            };
+
+            const codeText = extractText(children);
+
+            // Extract language from className (e.g., "language-python" -> "python")
+            const match = /language-(\w+)/.exec(className || '');
+            const language = match ? match[1] : 'python';
+
+            // Create unique ID for this assignment code block
+            const blockId = `assignment-code-${++assignmentCodeBlockCounter.current}`;
+
+            return (
+                <div className="mb-4">
+                    <div className="bg-blue-900/20 rounded-lg border border-blue-500/30 overflow-hidden">
+                        <div className="bg-blue-800/30 px-4 py-2 border-b border-blue-500/30 flex items-center justify-between">
+                            <span className="text-blue-300 text-sm font-medium capitalize">{language}</span>
+                            <button
+                                onClick={() => copyToClipboard(codeText, blockId)}
+                                className="flex items-center space-x-1 px-2 py-1 bg-blue-700/50 hover:bg-blue-600/50 rounded text-xs transition-all duration-200 text-blue-200 hover:text-white"
+                            >
+                                {copiedCode.has(blockId) ? (
+                                    <Check className="h-3 w-3 text-green-400" />
+                                ) : (
+                                    <Copy className="h-3 w-3" />
+                                )}
+                                <span className={copiedCode.has(blockId) ? 'text-green-400' : ''}>
+                                    {copiedCode.has(blockId) ? 'Copied!' : 'Copy'}
+                                </span>
+                            </button>
+                        </div>
+                        <SyntaxHighlighter
+                            language={language}
+                            style={vscDarkPlus}
+                            customStyle={{
+                                margin: 0,
+                                padding: '16px',
+                                background: 'transparent',
+                                fontSize: '13px',
+                                lineHeight: '1.5',
+                            }}
+                            showLineNumbers={false}
+                            wrapLines={true}
+                            wrapLongLines={true}
+                        >
+                            {codeText}
+                        </SyntaxHighlighter>
+                    </div>
+                </div>
+            );
+        },
+        blockquote: ({ children }: any) => (
+            <blockquote className="border-l-4 border-blue-400 pl-4 py-2 mb-4 bg-blue-500/5 rounded-r">
+                <div className="text-blue-200 italic">
+                    {children}
+                </div>
+            </blockquote>
+        ),
+        strong: ({ children }: any) => (
+            <strong className="font-bold text-blue-100">
+                {children}
+            </strong>
+        ),
+        em: ({ children }: any) => (
+            <em className="italic text-blue-200">
+                {children}
+            </em>
+        ),
+        hr: () => (
+            <hr className="my-4 border-0 h-px bg-blue-500/30" />
+        ),
+    }), [copyToClipboard, copiedCode]);
+
+    // Loading state
+    if (loading) {
+        return (
+            <div className="min-h-screen bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-white flex items-center justify-center">
+                <div className="text-center">
+                    <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-cyan-400 mx-auto mb-4"></div>
+                    <p className="text-gray-300">Loading project...</p>
+                </div>
+            </div>
+        );
+    }
+
+    // Error state
+    if (error) {
+        return (
+            <div className="min-h-screen bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-white flex items-center justify-center">
+                <div className="text-center max-w-md mx-auto p-6">
+                    <div className="w-16 h-16 bg-red-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
+                        <X className="h-8 w-8 text-red-400" />
+                    </div>
+                    <h2 className="text-2xl font-bold text-red-400 mb-4">Error</h2>
+                    <p className="text-gray-300 mb-6">{error}</p>
+                    <div className="flex space-x-3 justify-center">
+                        <button
+                            onClick={() => window.location.reload()}
+                            className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors"
+                        >
+                            Try Again
+                        </button>
+                        <button
+                            onClick={handleReportIssue}
+                            className="px-4 py-2 bg-red-500 hover:bg-red-600 rounded-lg transition-colors"
+                        >
+                            Report Issue
+                        </button>
+                    </div>
+                </div>
+
+                {/* Report Issue Modal - Include in error state */}
+                {showReportIssueModal && (
+                    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                        <div className="bg-gray-800/95 backdrop-blur-sm rounded-xl border border-white/10 max-w-lg w-full">
+                            <div className="p-6">
+                                <div className="flex items-center justify-between mb-4">
+                                    <h3 className="text-xl font-bold text-red-400">
+                                        Report Issue
+                                    </h3>
+                                    <button
+                                        onClick={() => setShowReportIssueModal(false)}
+                                        className="text-gray-400 hover:text-white transition-colors"
+                                    >
+                                        <X className="h-5 w-5" />
+                                    </button>
+                                </div>
+                                <p className="text-gray-300 mb-6">
+                                    Please help us improve by reporting the issue you encountered.
+                                </p>
+
+                                {/* Issue Type Selection */}
+                                <div className="mb-4">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                                        Issue Type <span className="text-red-400">*</span>
+                                    </label>
+                                    <select
+                                        value={issueType}
+                                        onChange={(e) => setIssueType(e.target.value)}
+                                        className="w-full p-3 bg-gray-700 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                                    >
+                                        <option value="">Select issue type...</option>
+                                        <option value="lesson-loading">Lesson not loading</option>
+                                        <option value="code-execution">Code execution error</option>
+                                        <option value="navigation">Navigation issue</option>
+                                        <option value="ui-bug">UI/Interface bug</option>
+                                        <option value="content-error">Content error</option>
+                                        <option value="performance">Performance issue</option>
+                                        <option value="other">Other</option>
+                                    </select>
+                                </div>
+
+                                {/* Issue Severity Selection */}
+                                <div className="mb-4">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                                        Severity
+                                    </label>
+                                    <select
+                                        value={issueSeverity}
+                                        onChange={(e) => setIssueSeverity(e.target.value)}
+                                        className="w-full p-3 bg-gray-700 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                                    >
+                                        <option value="low">Low - Minor inconvenience</option>
+                                        <option value="medium">Medium - Affects functionality</option>
+                                        <option value="high">High - Blocks progress</option>
+                                        <option value="critical">Critical - System unusable</option>
+                                    </select>
+                                </div>
+
+                                {/* Description Field */}
+                                <div className="mb-6">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                                        Description (Optional)
+                                    </label>
+                                    <textarea
+                                        value={issueDescription}
+                                        onChange={(e) => setIssueDescription(e.target.value)}
+                                        placeholder="Please provide additional details about the issue..."
+                                        className="w-full h-32 p-3 bg-gray-700 border border-gray-600 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500 resize-none"
+                                    />
+                                </div>
+
+                                <div className="flex space-x-3">
+                                    <button
+                                        onClick={() => setShowReportIssueModal(false)}
+                                        className="flex-1 px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors text-sm"
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        onClick={submitIssueReport}
+                                        disabled={!issueType.trim()}
+                                        className="flex-1 px-4 py-2 bg-red-500 hover:bg-red-600 disabled:bg-gray-600 disabled:cursor-not-allowed rounded-lg transition-colors text-sm"
+                                    >
+                                        Submit Report
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+        );
+    }
+
+    // No data state
+    if (!project || !currentLesson) {
+        return (
+            <div className="min-h-screen bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-white flex items-center justify-center">
+                <div className="text-center max-w-md mx-auto p-6">
+                    <div className="w-16 h-16 bg-gray-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
+                        <X className="h-8 w-8 text-gray-400" />
+                    </div>
+                    <h2 className="text-2xl font-bold text-gray-400 mb-4">No Data</h2>
+                    <p className="text-gray-300 mb-6">Project or lesson not found.</p>
+                    <div className="flex space-x-3 justify-center">
+                        <button
+                            onClick={() => window.location.reload()}
+                            className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors"
+                        >
+                            Try Again
+                        </button>
+                        <button
+                            onClick={handleReportIssue}
+                            className="px-4 py-2 bg-red-500 hover:bg-red-600 rounded-lg transition-colors"
+                        >
+                            Report Issue
+                        </button>
+                    </div>
+                </div>
+
+                {/* Report Issue Modal - Include in no data state */}
+                {showReportIssueModal && (
+                    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                        <div className="bg-gray-800/95 backdrop-blur-sm rounded-xl border border-white/10 max-w-lg w-full">
+                            <div className="p-6">
+                                <div className="flex items-center justify-between mb-4">
+                                    <h3 className="text-xl font-bold text-red-400">
+                                        Report Issue
+                                    </h3>
+                                    <button
+                                        onClick={() => setShowReportIssueModal(false)}
+                                        className="text-gray-400 hover:text-white transition-colors"
+                                    >
+                                        <X className="h-5 w-5" />
+                                    </button>
+                                </div>
+                                <p className="text-gray-300 mb-6">
+                                    Please help us improve by reporting the issue you encountered.
+                                </p>
+
+                                {/* Issue Type Selection */}
+                                <div className="mb-4">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                                        Issue Type <span className="text-red-400">*</span>
+                                    </label>
+                                    <select
+                                        value={issueType}
+                                        onChange={(e) => setIssueType(e.target.value)}
+                                        className="w-full p-3 bg-gray-700 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                                    >
+                                        <option value="">Select issue type...</option>
+                                        <option value="lesson-loading">Lesson not loading</option>
+                                        <option value="code-execution">Code execution error</option>
+                                        <option value="navigation">Navigation issue</option>
+                                        <option value="ui-bug">UI/Interface bug</option>
+                                        <option value="content-error">Content error</option>
+                                        <option value="performance">Performance issue</option>
+                                        <option value="other">Other</option>
+                                    </select>
+                                </div>
+
+                                {/* Issue Severity Selection */}
+                                <div className="mb-4">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                                        Severity
+                                    </label>
+                                    <select
+                                        value={issueSeverity}
+                                        onChange={(e) => setIssueSeverity(e.target.value)}
+                                        className="w-full p-3 bg-gray-700 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                                    >
+                                        <option value="low">Low - Minor inconvenience</option>
+                                        <option value="medium">Medium - Affects functionality</option>
+                                        <option value="high">High - Blocks progress</option>
+                                        <option value="critical">Critical - System unusable</option>
+                                    </select>
+                                </div>
+
+                                {/* Description Field */}
+                                <div className="mb-6">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                                        Description (Optional)
+                                    </label>
+                                    <textarea
+                                        value={issueDescription}
+                                        onChange={(e) => setIssueDescription(e.target.value)}
+                                        placeholder="Please provide additional details about the issue..."
+                                        className="w-full h-32 p-3 bg-gray-700 border border-gray-600 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500 resize-none"
+                                    />
+                                </div>
+
+                                <div className="flex space-x-3">
+                                    <button
+                                        onClick={() => setShowReportIssueModal(false)}
+                                        className="flex-1 px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors text-sm"
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        onClick={submitIssueReport}
+                                        disabled={!issueType.trim()}
+                                        className="flex-1 px-4 py-2 bg-red-500 hover:bg-red-600 disabled:bg-gray-600 disabled:cursor-not-allowed rounded-lg transition-colors text-sm"
+                                    >
+                                        Submit Report
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+        );
+    }
+
+    return (
+        <div className="bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-white" style={{ minHeight: 'calc(100vh - 64px)' }}>
+            {/* Collapsible Menu */}
+            <div className={`fixed left-0 top-0 h-full bg-gray-800/95 backdrop-blur-sm border-r border-white/10 z-50 transition-transform duration-300 ${isMenuOpen ? 'translate-x-0' : '-translate-x-full'
+                }`}>
+                <div className="w-80 h-full flex flex-col">
+                    <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                        <h3 className="text-lg font-semibold">Course Modules</h3>
+                        <button
+                            onClick={() => setIsMenuOpen(false)}
+                            className="p-1 hover:bg-white/10 rounded"
+                        >
+                            <X className="h-5 w-5" />
+                        </button>
+                    </div>
+                    <div className="flex-1 overflow-y-auto p-4">
+                        <div className="space-y-2">
+                            {modules.map((module, moduleIndex) => {
+                                const isExpanded = expandedModules.has(moduleIndex);
+                                const isCurrentModule = moduleIndex === currentModuleIndex;
+
+                                return (
+                                    <div key={module.id} className="space-y-1">
+                                        {/* Module Header - Clickable to toggle */}
+                                        <button
+                                            onClick={() => toggleModule(moduleIndex)}
+                                            className={`w-full text-left bg-gray-700/30 rounded-lg p-3 transition-all duration-200 hover:bg-gray-700/50 ${isCurrentModule ? 'ring-2 ring-cyan-400/50' : ''
+                                                }`}
+                                        >
+                                            <div className="flex items-center justify-between">
+                                                <div className="flex-1">
+                                                    <h4 className="text-sm font-semibold text-cyan-400 mb-1">
+                                                        Module {moduleIndex + 1}: {module.title}
+                                                    </h4>
+                                                </div>
+                                                <div className="ml-2 flex-shrink-0">
+                                                    {isExpanded ? (
+                                                        <ChevronDown className="h-4 w-4 text-gray-400" />
+                                                    ) : (
+                                                        <ChevronRight className="h-4 w-4 text-gray-400" />
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </button>
+
+                                        {/* Lessons in Module - Only show if expanded */}
+                                        {isExpanded && (
+                                            <div className="ml-4 space-y-1">
+                                                {module.lessons.map((lesson, lessonIndex) => {
+                                                    const lessonKey = `${module.id}_${lesson.id}`;
+                                                    const isCompleted = completedLessons.has(lessonKey);
+
+                                                    return (
+                                                        <button
+                                                            key={lesson.id}
+                                                            onClick={() => goToLesson(moduleIndex, lessonIndex)}
+                                                            className={`w-full text-left p-2 rounded-lg transition-all duration-200 ${moduleIndex === currentModuleIndex && lessonIndex === currentLessonIndex
+                                                                ? 'bg-cyan-500/20 border border-cyan-400/50'
+                                                                : 'hover:bg-white/10 border border-transparent'
+                                                                }`}
+                                                        >
+                                                            <div className="flex items-center">
+                                                                {isCompleted ? (
+                                                                    <Check className="h-3 w-3 text-green-400 mr-2" />
+                                                                ) : (
+                                                                    <Circle className="h-3 w-3 text-gray-400 mr-2" />
+                                                                )}
+                                                                <span className="text-xs font-medium">
+                                                                    Lesson {lesson.number}
+                                                                </span>
+                                                            </div>
+                                                            <p className="text-xs text-gray-300 ml-5">{lesson.title}</p>
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            {/* Main Content */}
+            <div className="flex" style={{ height: 'calc(100vh - 64px)' }}>
+                {/* Left Side - Lesson Content */}
+                <div className="flex-1 flex flex-col">
+                    {/* Header */}
+                    <div className="bg-gray-800/50 backdrop-blur-sm border-b border-white/10 p-4">
+                        <div className="flex items-center justify-between">
+                            <div className="flex items-center">
+                                <button
+                                    onClick={() => setIsMenuOpen(true)}
+                                    className="p-2 hover:bg-white/10 rounded-lg mr-3"
+                                >
+                                    <Menu className="h-5 w-5" />
+                                </button>
+                                <div>
+                                    <h1 className="text-xl font-bold">{project.title}</h1>
+                                    <p className="text-sm text-gray-400">
+                                        Module {currentModuleIndex + 1}: {currentModule?.title}
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* AI Recommendations - Left Section */}
+                    <div className="bg-gradient-to-r from-cyan-500/10 to-blue-500/10 border-b border-cyan-500/20 p-3">
+                        <div className="flex items-center mb-2">
+                            <Lightbulb className="h-4 w-4 text-cyan-400 mr-2" />
+                            <h3 className="text-base font-semibold text-cyan-400">Analysis</h3>
+                        </div>
+
+                        {!output ? (
+                            <div className="bg-gray-900/50 rounded-lg border border-gray-700 p-4 text-center">
+                                <div className="flex flex-col items-center">
+                                    <Lightbulb className="h-6 w-6 text-gray-500 mb-2" />
+                                    <p className="text-gray-400 text-sm">
+                                        Execute the code to get AI-powered recommendations
+                                    </p>
+                                </div>
+                            </div>
+                        ) : isAnalyzing ? (
+                            <div className="bg-gray-700/50 rounded-lg p-3 border border-gray-600/50">
+                                <div className="flex items-center justify-center">
+                                    <div className="animate-spin rounded-full h-3 w-3 border-b-2 border-cyan-400 mr-2"></div>
+                                    <p className="text-gray-300 text-sm">Analyzing your code...</p>
+                                </div>
+                            </div>
+                        ) : aiAnalysis && aiAnalysis.success && aiAnalysis.data ? (
+                            <div className="bg-gray-800/50 rounded-lg p-3 border border-cyan-500/30">
+                                <div className="space-y-2">
+                                    {/* AI Feedback */}
+                                    <div className="flex items-start">
+                                        <span className="text-green-400 mr-2 text-sm">✅</span>
+                                        <p className="text-sm text-gray-200">{aiAnalysis.data.aiAnalysis.feedback}</p>
+                                    </div>
+
+                                    {/* AI Recommendation */}
+                                    <div className="flex items-start">
+                                        <span className="text-yellow-400 mr-2 text-sm">💡</span>
+                                        <p className="text-sm text-gray-200">{aiAnalysis.data.aiAnalysis.recommendation}</p>
+                                    </div>
+
+                                    {/* Weaknesses if any */}
+                                    {aiAnalysis.data.aiAnalysis.weaknesses.length > 0 && (
+                                        <div className="flex items-start">
+                                            <span className="text-red-400 mr-2 text-sm">🔧</span>
+                                            <div>
+                                                <p className="text-sm text-red-400 font-medium mb-1">Areas to improve:</p>
+                                                <ul className="text-sm text-gray-300 space-y-0.5">
+                                                    {aiAnalysis.data.aiAnalysis.weaknesses.map((weakness, index) => (
+                                                        <li key={index}>• {weakness}</li>
+                                                    ))}
+                                                </ul>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        ) : aiAnalysis && !aiAnalysis.success ? (
+                            <div className="bg-red-900/20 rounded-lg p-3 border border-red-600/50">
+                                <div className="flex items-center mb-1">
+                                    <X className="h-3 w-3 text-red-400 mr-2" />
+                                    <h4 className="text-xs font-medium text-red-400">Analysis Failed</h4>
+                                </div>
+                                <p className="text-xs text-gray-300">{aiAnalysis.message}</p>
+                            </div>
+                        ) : (
+                            <div className="bg-gray-700/50 rounded-lg p-3 border border-gray-600/50">
+                                <div className="flex items-center mb-2">
+                                    <BookOpen className="h-3 w-3 text-purple-400 mr-2" />
+                                    <h4 className="text-xs font-medium text-white">Study Tips</h4>
+                                </div>
+                                <ul className="text-xs text-gray-300 space-y-0.5">
+                                    <li>• Read the assignment carefully</li>
+                                    <li>• Test your code step by step</li>
+                                    <li>• Use the solution as reference</li>
+                                    <li>• Compare your output with expected output</li>
+                                    <li>• Debug any errors systematically</li>
+                                </ul>
+                            </div>
+                        )}
+                    </div>
+
+                    {/* Lesson Content */}
+                    <div className="flex-1 overflow-y-auto p-6">
+                        <div className="max-w-4xl">
+                            <div className="mb-6">
+                                <div className="flex items-center mb-2">
+                                    <span className="bg-cyan-500/20 text-cyan-400 px-2 py-1 rounded text-xs font-medium mr-3">
+                                        Module {currentModuleIndex + 1}
+                                    </span>
+                                    <span className="text-sm text-gray-400">
+                                        Lesson {currentLessonIndex + 1} of {currentModule?.lessons.length || 0}
+                                    </span>
+                                </div>
+                                <div className="flex items-center justify-between mb-4">
+                                    <h2 className="text-2xl font-bold">{currentLesson.title}</h2>
+                                    {currentLesson && currentModule && completedLessons.has(`${currentModule.id}_${currentLesson.id}`) && (
+                                        <div className="flex items-center text-green-400">
+                                            <Check className="h-5 w-5 mr-2" />
+                                            <span className="text-sm font-medium">Lesson Completed</span>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+
+                            {/* Markdown Content */}
+                            <div className="markdown-content prose prose-invert max-w-none leading-relaxed">
+                                <ReactMarkdown
+                                    remarkPlugins={[remarkGfm]}
+                                    components={markdownComponents}
+                                >
+                                    {currentLesson.lesson}
+                                </ReactMarkdown>
+                            </div>
+
+                            {/* Assignment */}
+                            {currentLesson.assignment && (
+                                <div className="mt-8 bg-gradient-to-r from-blue-500/10 to-cyan-500/10 border border-blue-500/30 rounded-xl p-6">
+                                    <div className="prose prose-invert max-w-none">
+                                        <ReactMarkdown
+                                            remarkPlugins={[remarkGfm]}
+                                            components={assignmentMarkdownComponents}
+                                        >
+                                            {currentLesson.assignment}
+                                        </ReactMarkdown>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+
+                {/* Right Side - Code Editor */}
+                <div className="w-1/2 flex flex-col border-l border-white/10">
+                    {/* Editor Header */}
+                    <div className="bg-gray-800/50 backdrop-blur-sm border-b border-white/10 p-4">
+                        <div className="flex items-center justify-between">
+                            <h3 className="text-lg font-semibold">Code Editor</h3>
+                            <div className="flex items-center space-x-2">
+                                <button
+                                    onClick={() => setShowSolution(true)}
+                                    className="flex items-center text-gray-400 hover:text-white transition-colors"
+                                >
+                                    <Eye className="h-4 w-4 mr-2" />
+                                    View Solution
+                                </button>
+
+                                {aiAnalysis && aiAnalysis.success && aiAnalysis.data && aiAnalysis.data.aiAnalysis.hints.length > 0 && (
+                                    <button
+                                        onClick={() => setShowHintModal(true)}
+                                        className="flex items-center text-cyan-400 hover:text-cyan-300 transition-colors px-2"
+                                    >
+                                        <HelpCircle className="h-4 w-4 mr-2" />
+                                        Hints
+                                    </button>
+                                )}
+
+                                <button
+                                    onClick={runCode}
+                                    disabled={isRunning || !pyodideReady || pyodideLoading || runButtonCooldown}
+                                    className="flex items-center px-4 py-2 bg-cyan-500 hover:bg-cyan-600 disabled:bg-gray-600 disabled:cursor-not-allowed rounded-lg transition-colors"
+                                >
+                                    <Play className="h-4 w-4 mr-2" />
+                                    {pyodideLoading ? 'Loading Python...' : isRunning ? 'Running...' : runButtonCooldown ? 'Please wait...' : pyodideReady ? 'Run' : 'Initializing...'}
+                                </button>
+                                {pyodideLoading && (
+                                    <div className="text-xs text-gray-400">
+                                        Loading Python runtime...
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+
+
+                    {/* Monaco Editor */}
+                    <div className="flex-1">
+                        <Editor
+                            height="100%"
+                            defaultLanguage="python"
+                            value={code}
+                            onChange={(value) => setCode(value || '')}
+                            onMount={handleEditorDidMount}
+                            theme="vs-dark"
+                            options={{
+                                fontSize: 14,
+                                minimap: { enabled: false },
+                                scrollBeyondLastLine: false,
+                                automaticLayout: true,
+                                padding: { top: 16, bottom: 16 },
+                                lineNumbers: 'on',
+                                renderLineHighlight: 'line',
+                                selectOnLineNumbers: true,
+                                roundedSelection: false,
+                                readOnly: false,
+                                cursorStyle: 'line',
+                                wordWrap: 'on',
+                                folding: true,
+                                lineDecorationsWidth: 10,
+                                lineNumbersMinChars: 3,
+                                glyphMargin: false,
+                                contextmenu: true,
+                                mouseWheelZoom: true,
+                                smoothScrolling: true,
+                                cursorBlinking: 'blink',
+                                cursorSmoothCaretAnimation: "on",
+                                cursorWidth: 0,
+                                fontFamily: 'Monaco, Menlo, "Ubuntu Mono", monospace',
+                            }}
+                        />
+                    </div>
+
+                    {/* Output Section */}
+                    <div className="bg-gray-800/50 backdrop-blur-sm border-t border-white/10 p-4">
+                        <div className="flex items-center justify-between mb-2">
+                            <h4 className="text-sm font-semibold">Output</h4>
+                            {currentLesson && !isCorrect && output && !hasError && !isRunning && (
+                                <span className="text-yellow-400 text-xs flex items-center">
+                                    <Circle className="h-3 w-3 mr-1" />
+                                    Result doesn't match the assignment
+                                </span>
+                            )}
+                        </div>
+                        <div className={`bg-gray-900/50 rounded-lg p-3 min-h-[100px] font-mono text-sm ${hasError ? 'text-red-400' : 'text-gray-200'
+                            }`}>
+                            {pyodideLoading ? 'Loading Python runtime...' :
+                                !pyodideReady ? 'Initializing Python runtime...' :
+                                    output || 'Click "Run" to execute your code...'}
+                        </div>
+                    </div>
+
+
+
+                </div>
+            </div>
+
+            {/* Solution Modal */}
+            {showSolution && currentLesson && (
+                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-gray-800/95 backdrop-blur-sm rounded-xl border border-white/10 max-w-2xl w-full max-h-[80vh] overflow-hidden">
+                        <div className="p-6 border-b border-white/10">
+                            <div className="flex items-center justify-between">
+                                <h3 className="text-xl font-bold">Solution</h3>
+                                <button
+                                    onClick={() => setShowSolution(false)}
+                                    className="p-2 hover:bg-white/10 rounded-lg"
+                                >
+                                    <X className="h-5 w-5" />
+                                </button>
+                            </div>
+                        </div>
+                        <div className="p-6 overflow-y-auto">
+                            <div className="bg-gray-900/50 rounded-lg border border-gray-700 overflow-hidden">
+                                <div className="bg-gray-800 px-4 py-2 border-b border-gray-700 flex items-center justify-between">
+                                    <span className="text-gray-400 text-sm font-medium">Solution Code</span>
+                                    <button
+                                        onClick={() => copyToClipboard(currentLesson.solutionCode, 'solution-code')}
+                                        className="flex items-center space-x-2 px-3 py-1.5 bg-gray-700 hover:bg-gray-600 rounded-lg transition-all duration-200 text-sm text-gray-300 hover:text-white"
+                                    >
+                                        {copiedCode.has('solution-code') ? (
+                                            <Check className="h-4 w-4 text-green-400" />
+                                        ) : (
+                                            <Copy className="h-4 w-4" />
+                                        )}
+                                        <span className={copiedCode.has('solution-code') ? 'text-green-400' : ''}>
+                                            {copiedCode.has('solution-code') ? 'Copied!' : 'Copy'}
+                                        </span>
+                                    </button>
+                                </div>
+                                <pre className="p-4 text-sm text-gray-200 whitespace-pre-wrap font-mono leading-relaxed">
+                                    {currentLesson.solutionCode}
+                                </pre>
+                            </div>
+                            {currentLesson.expectedOutput && (
+                                <div className="mt-4">
+                                    <h4 className="text-sm font-semibold mb-2">Expected Output:</h4>
+                                    <div className="bg-gray-900/50 rounded-lg border border-gray-700 overflow-hidden">
+                                        <div className="bg-gray-800 px-4 py-2 border-b border-gray-700 flex items-center justify-between">
+                                            <span className="text-gray-400 text-sm font-medium">Output</span>
+                                            <button
+                                                onClick={() => copyToClipboard(currentLesson.expectedOutput, 'expected-output')}
+                                                className="flex items-center space-x-2 px-3 py-1.5 bg-gray-700 hover:bg-gray-600 rounded-lg transition-all duration-200 text-sm text-gray-300 hover:text-white"
+                                            >
+                                                {copiedCode.has('expected-output') ? (
+                                                    <Check className="h-4 w-4 text-green-400" />
+                                                ) : (
+                                                    <Copy className="h-4 w-4" />
+                                                )}
+                                                <span className={copiedCode.has('expected-output') ? 'text-green-400' : ''}>
+                                                    {copiedCode.has('expected-output') ? 'Copied!' : 'Copy'}
+                                                </span>
+                                            </button>
+                                        </div>
+                                        <pre className="p-4 text-sm text-gray-200 whitespace-pre-wrap font-mono leading-relaxed">
+                                            {currentLesson.expectedOutput}
+                                        </pre>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Success Modal */}
+            {showSuccessModal && (
+                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-gray-800/95 backdrop-blur-sm rounded-xl border border-white/10 max-w-md w-full">
+                        <div className="p-6 text-center">
+                            <div className="flex justify-center mb-4">
+                                <div className="w-16 h-16 bg-green-500/20 rounded-full flex items-center justify-center">
+                                    <Check className="h-8 w-8 text-green-400" />
+                                </div>
+                            </div>
+                            <h3 className="text-2xl font-bold text-green-400 mb-2">
+                                🎉 Congratulations!
+                            </h3>
+                            <p className="text-gray-300 mb-6">
+                                You've successfully completed this lesson! Your code is correct and matches the expected output.
+                            </p>
+                            <div className="flex justify-center">
+                                <button
+                                    onClick={() => setShowSuccessModal(false)}
+                                    className="px-6 py-2 bg-green-500 hover:bg-green-600 rounded-lg transition-colors text-sm"
+                                >
+                                    Continue Learning
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Hint Modal */}
+            {showHintModal && aiAnalysis && aiAnalysis.success && aiAnalysis.data && (
+                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-gray-800/95 backdrop-blur-sm rounded-xl border border-white/10 max-w-md w-full">
+                        <div className="p-6">
+                            <div className="flex items-center justify-between mb-4">
+                                <h3 className="text-xl font-bold text-blue-400 flex items-center">
+                                    <HelpCircle className="h-5 w-5 mr-2" />
+                                    Hints
+                                </h3>
+                                <button
+                                    onClick={() => setShowHintModal(false)}
+                                    className="text-gray-400 hover:text-white transition-colors"
+                                >
+                                    <X className="h-5 w-5" />
+                                </button>
+                            </div>
+                            <div className="space-y-3">
+                                {aiAnalysis.data.aiAnalysis.hints.map((hint, index) => (
+                                    <div key={index} className="flex items-start">
+                                        <span className="text-blue-400 mr-2 mt-1">💡</span>
+                                        <p className="text-sm text-gray-200">{hint}</p>
+                                    </div>
+                                ))}
+                            </div>
+                            <div className="flex justify-end mt-6">
+                                <button
+                                    onClick={() => setShowHintModal(false)}
+                                    className="px-4 py-2 bg-blue-500 hover:bg-blue-600 rounded-lg transition-colors text-sm"
+                                >
+                                    Got it!
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Report Issue Modal */}
+            {showReportIssueModal && (
+                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-gray-800/95 backdrop-blur-sm rounded-xl border border-white/10 max-w-md w-full">
+                        <div className="p-6">
+                            <div className="flex items-center justify-between mb-4">
+                                <h3 className="text-xl font-bold text-red-400">
+                                    Report Issue
+                                </h3>
+                                <button
+                                    onClick={() => setShowReportIssueModal(false)}
+                                    className="text-gray-400 hover:text-white transition-colors"
+                                >
+                                    <X className="h-5 w-5" />
+                                </button>
+                            </div>
+                            <p className="text-gray-300 mb-4">
+                                Please describe the issue you encountered. This will help us improve the platform.
+                            </p>
+                            <textarea
+                                value={issueDescription}
+                                onChange={(e) => setIssueDescription(e.target.value)}
+                                placeholder="Describe the issue..."
+                                className="w-full h-32 p-3 bg-gray-700 border border-gray-600 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500 resize-none"
+                            />
+                            <div className="flex space-x-3 mt-4">
+                                <button
+                                    onClick={() => setShowReportIssueModal(false)}
+                                    className="flex-1 px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors text-sm"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    onClick={submitIssueReport}
+                                    disabled={!issueDescription.trim()}
+                                    className="flex-1 px-4 py-2 bg-red-500 hover:bg-red-600 disabled:bg-gray-600 disabled:cursor-not-allowed rounded-lg transition-colors text-sm"
+                                >
+                                    Submit Report
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+};
+
+export default LessonPage;

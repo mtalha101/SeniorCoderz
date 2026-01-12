@@ -1,0 +1,36 @@
+# Language detection for GitHub statistics
+# Ensure web development languages are properly detected
+
+# TypeScript files - count all TypeScript files
+*.ts linguist-detectable=true
+*.ts linguist-language=TypeScript
+*.tsx linguist-detectable=true
+*.tsx linguist-language=TypeScript
+
+# JavaScript files - count JavaScript files
+*.js linguist-detectable=true
+*.js linguist-language=JavaScript
+*.jsx linguist-detectable=true
+*.jsx linguist-language=JavaScript
+
+# JSON files - count JSON files
+*.json linguist-detectable=true
+*.json linguist-language=JSON
+
+# CSS files - count CSS files
+*.css linguist-detectable=true
+*.css linguist-language=CSS
+
+# HTML files - count HTML files
+*.html linguist-detectable=true
+*.html linguist-language=HTML
+
+# Markdown files - mark as documentation (doesn't count toward code stats)
+*.md linguist-documentation=true
+
+# Exclude generated/vendored files from statistics
+**/node_modules/** linguist-vendored=true
+**/dist/** linguist-generated=true
+**/build/** linguist-vendored=true
+**/.vite/** linguist-generated=true
+**/coverage/** linguist-generated=true
